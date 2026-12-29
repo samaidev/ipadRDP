@@ -1,0 +1,590 @@
+#import "RDPSessionViewController.h"
+#import "RDPSession.h"
+
+#define PTR_FLAGS_MOVE 0x0800
+#define PTR_FLAGS_DOWN 0x8000
+#define PTR_FLAGS_BUTTON1 0x1000
+#define PTR_FLAGS_BUTTON2 0x2000
+#define PTR_FLAGS_WHEEL 0x0200
+#define PTR_FLAGS_WHEEL_NEGATIVE 0x0100
+
+// RDP pointer flags (buttons) as used by FreeRDP input events.
+static const uint16_t kLeftDown = PTR_FLAGS_BUTTON1 | PTR_FLAGS_DOWN;
+static const uint16_t kLeftUp = PTR_FLAGS_BUTTON1;
+static const uint16_t kRightDown = PTR_FLAGS_BUTTON2 | PTR_FLAGS_DOWN;
+static const uint16_t kRightUp = PTR_FLAGS_BUTTON2;
+static const uint16_t kWheelUp = PTR_FLAGS_WHEEL | 0x0078;
+static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 0x0088;
+
+@interface RDPSessionViewController () <RDPSessionDelegate, UIGestureRecognizerDelegate, UITextFieldDelegate, UIAlertViewDelegate>
+@property (nonatomic, strong) Bookmark *bookmark;
+@property (nonatomic, strong) RDPSession *session;
+@property (nonatomic, strong) UIView *screenView;        // shows the remote framebuffer
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIScrollView *toolbar;
+@property (nonatomic, strong) UITextField *keyField;     // hidden first responder for typing
+@property (nonatomic, strong) UIButton *rightButton;
+@property (nonatomic, strong) UIButton *ctrlButton;
+@property (nonatomic, strong) UIButton *altButton;
+@property (nonatomic, strong) UIButton *winButton;
+@property (nonatomic, assign) int remoteW;
+@property (nonatomic, assign) int remoteH;
+@property (nonatomic, assign) CGFloat keyboardHeight;
+@property (nonatomic, assign) BOOL rightClickMode;
+@property (nonatomic, assign) BOOL modCtrl;
+@property (nonatomic, assign) BOOL modAlt;
+@property (nonatomic, assign) BOOL modWin;
+@property (nonatomic, copy) NSString *lastKeyText;
+@property (nonatomic, assign) BOOL finished;             // alert already shown / leaving
+@end
+
+@implementation RDPSessionViewController
+
+- (instancetype)initWithBookmark:(Bookmark *)bookmark {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _bookmark = bookmark;
+        _remoteW = 1024;
+        _remoteH = 768;
+    }
+    return self;
+}
+
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
+- (BOOL)shouldAutorotate {
+    return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskAll;
+}
+
+#pragma mark - Lifecycle
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor blackColor];
+    self.hidesBottomBarWhenPushed = YES;
+    self.title = [self.bookmark displayName];
+
+    self.navigationItem.hidesBackButton = YES;
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"断开" style:UIBarButtonItemStylePlain target:self action:@selector(disconnectTapped)];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"键盘" style:UIBarButtonItemStylePlain target:self action:@selector(toggleKeyboard)];
+
+    self.screenView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.screenView.backgroundColor = [UIColor blackColor];
+    self.screenView.layer.contentsGravity = kCAGravityResizeAspect;
+    self.screenView.layer.backgroundColor = [UIColor blackColor].CGColor;
+    self.screenView.multipleTouchEnabled = YES;
+    [self.view addSubview:self.screenView];
+
+    self.statusLabel = [[UILabel alloc] initWithFrame:self.view.bounds];
+    self.statusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.statusLabel.backgroundColor = [UIColor blackColor];
+    self.statusLabel.textColor = [UIColor whiteColor];
+    self.statusLabel.font = [UIFont systemFontOfSize:20];
+    self.statusLabel.textAlignment = NSTextAlignmentCenter;
+    self.statusLabel.numberOfLines = 0;
+    self.statusLabel.text = @"正在连接...";
+    [self.view addSubview:self.statusLabel];
+
+    [self buildToolbar];
+    [self buildGestures];
+
+    // Invisible text field: becomes first responder so the iPad keyboard shows up.
+    self.keyField = [[UITextField alloc] initWithFrame:CGRectMake(self.view.bounds.size.width / 2, 80, 2, 2)];
+    self.keyField.alpha = 0.02;
+    self.keyField.enablesReturnKeyAutomatically = NO;
+    self.keyField.delegate = self;
+    self.keyField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.keyField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.keyField.spellCheckingType = UITextSpellCheckingTypeNo;
+    self.keyField.returnKeyType = UIReturnKeyDefault;
+    [self.keyField addTarget:self action:@selector(keyFieldChanged:) forControlEvents:UIControlEventEditingChanged];
+    [self.view addSubview:self.keyField];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChange:)
+                                                 name:UIKeyboardWillChangeFrameNotification
+                                               object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(keyboardWillChange:)
+                                                 name:UIKeyboardWillHideNotification
+                                               object:nil];
+
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    CGSize desktop = CGSizeMake(MAX(screen.width, screen.height), MIN(screen.width, screen.height));
+    self.session = [[RDPSession alloc] initWithBookmark:self.bookmark screenSize:desktop];
+    if (!self.session) {
+        [self showFinishedAlertWithTitle:@"无法启动连接" message:@"连接参数无效，请检查地址和端口。"];
+        return;
+    }
+    self.session.delegate = self;
+    [self.session start];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    // Avoid an accidental swipe-pop that would drop the session.
+    self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.keyField resignFirstResponder];
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isMovingFromParentViewController || self.isBeingDismissed) {
+        [self.session disconnect];
+        self.session.delegate = nil;
+    }
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutToolbar];
+}
+
+#pragma mark - Toolbar
+
+- (void)layoutToolbar {
+    CGRect b = self.view.bounds;
+    CGFloat h = 44;
+    self.toolbar.frame = CGRectMake(0, b.size.height - self.keyboardHeight - h, b.size.width, h);
+    // Keep the keyboard field reachable even while the toolbar is covered.
+    self.screenView.frame = b;
+}
+
+- (UIButton *)addButtonTitle:(NSString *)title action:(SEL)action toX:(CGFloat)x {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    CGFloat w = MAX(46, title.length * 16 + 18);
+    b.frame = CGRectMake(x, 4, w, 36);
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:15];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithRed:1 green:0.85 blue:0.2 alpha:1] forState:UIControlStateSelected];
+    b.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1];
+    b.layer.cornerRadius = 5;
+    b.autoresizingMask = UIViewAutoresizingFlexibleTopMargin;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [self.toolbar addSubview:b];
+    return b;
+}
+
+- (void)addKeyTitle:(NSString *)title code:(uint16_t)code extended:(BOOL)extended atX:(CGFloat *)x {
+    UIButton *b = [self addButtonTitle:title action:@selector(keyTapped:) toX:*x];
+    b.tag = (NSInteger)(code | (extended ? 0x10000 : 0));
+    *x = CGRectGetMaxX(b.frame) + 4;
+}
+
+- (void)buildToolbar {
+    self.toolbar = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.toolbar.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+    self.toolbar.showsHorizontalScrollIndicator = NO;
+    self.toolbar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+    [self.view addSubview:self.toolbar];
+
+    CGFloat x = 4;
+
+    UIButton *kb = [self addButtonTitle:@"键盘" action:@selector(toggleKeyboard) toX:x];
+    x = CGRectGetMaxX(kb.frame) + 4;
+
+    self.ctrlButton = [self addButtonTitle:@"Ctrl" action:@selector(toggleCtrl) toX:x];
+    x = CGRectGetMaxX(self.ctrlButton.frame) + 4;
+    self.altButton = [self addButtonTitle:@"Alt" action:@selector(toggleAlt) toX:x];
+    x = CGRectGetMaxX(self.altButton.frame) + 4;
+    self.winButton = [self addButtonTitle:@"Win" action:@selector(toggleWin) toX:x];
+    x = CGRectGetMaxX(self.winButton.frame) + 4;
+
+    [self addKeyTitle:@"Esc" code:0x01 extended:NO atX:&x];
+    [self addKeyTitle:@"Tab" code:0x0F extended:NO atX:&x];
+    [self addKeyTitle:@"Enter" code:0x1C extended:NO atX:&x];
+    [self addKeyTitle:@"⌫" code:0x0E extended:NO atX:&x];
+    [self addKeyTitle:@"Del" code:0x53 extended:YES atX:&x];
+    [self addKeyTitle:@"←" code:0x4B extended:YES atX:&x];
+    [self addKeyTitle:@"↑" code:0x48 extended:YES atX:&x];
+    [self addKeyTitle:@"↓" code:0x50 extended:YES atX:&x];
+    [self addKeyTitle:@"→" code:0x4D extended:YES atX:&x];
+    [self addKeyTitle:@"F4" code:0x3E extended:NO atX:&x];
+    [self addKeyTitle:@"F5" code:0x3F extended:NO atX:&x];
+
+    self.rightButton = [self addButtonTitle:@"右键" action:@selector(toggleRightClick) toX:x];
+    x = CGRectGetMaxX(self.rightButton.frame) + 4;
+
+    UIButton *paste = [self addButtonTitle:@"发送剪贴板" action:@selector(sendClipboardTapped) toX:x];
+    x = CGRectGetMaxX(paste.frame) + 4;
+
+    self.toolbar.contentSize = CGSizeMake(x, 44);
+    [self layoutToolbar];
+}
+
+- (void)keyboardWillChange:(NSNotification *)note {
+    CGFloat kbHeight = 0;
+    if ([note.name isEqualToString:UIKeyboardWillHideNotification]) {
+        kbHeight = 0;
+    } else {
+        CGRect kb = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+        CGRect kbInView = [self.view convertRect:kb fromView:nil];
+        kbHeight = MAX(0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(kbInView));
+    }
+    self.keyboardHeight = kbHeight;
+    NSTimeInterval dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (dur <= 0)
+        dur = 0.25;
+    [UIView animateWithDuration:dur animations:^{
+        [self layoutToolbar];
+    }];
+}
+
+- (void)toggleKeyboard {
+    if (self.keyField.isFirstResponder)
+        [self.keyField resignFirstResponder];
+    else
+        [self.keyField becomeFirstResponder];
+}
+
+- (void)disconnectTapped {
+    [self.session disconnect];
+    self.navigationItem.leftBarButtonItem.enabled = NO;
+}
+
+#pragma mark - Modifier buttons
+
+- (void)toggleCtrl {
+    self.modCtrl = !self.modCtrl;
+    self.ctrlButton.selected = self.modCtrl;
+}
+- (void)toggleAlt {
+    self.modAlt = !self.modAlt;
+    self.altButton.selected = self.modAlt;
+}
+- (void)toggleWin {
+    self.modWin = !self.modWin;
+    self.winButton.selected = self.modWin;
+}
+- (void)toggleRightClick {
+    self.rightClickMode = !self.rightClickMode;
+    self.rightButton.selected = self.rightClickMode;
+}
+
+- (void)clearModifiers {
+    self.modCtrl = NO;
+    self.modAlt = NO;
+    self.modWin = NO;
+    self.ctrlButton.selected = NO;
+    self.altButton.selected = NO;
+    self.winButton.selected = NO;
+}
+
+#pragma mark - Keyboard
+
+// US layout scancodes for ASCII letters and digits.
+static uint16_t scancodeForChar(unichar ch) {
+    if (ch >= 'a' && ch <= 'z') {
+        static const uint8_t map[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                        0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+        return map[ch - 'a'];
+    }
+    if (ch >= 'A' && ch <= 'Z')
+        return scancodeForChar(ch - 'A' + 'a');
+    if (ch >= '1' && ch <= '9')
+        return 0x02 + (uint16_t)(ch - '1');
+    if (ch == '0')
+        return 0x0B;
+    return 0;
+}
+
+- (void)tapKey:(uint16_t)code extended:(BOOL)extended {
+    [self.session sendScancode:code extended:extended down:YES];
+    [self.session sendScancode:code extended:extended down:NO];
+}
+
+- (void)sendKeyCode:(uint16_t)code extended:(BOOL)extended {
+    BOOL hadMods = self.modCtrl || self.modAlt || self.modWin;
+    if (self.modCtrl)
+        [self.session sendScancode:0x1D extended:NO down:YES];
+    if (self.modAlt)
+        [self.session sendScancode:0x38 extended:NO down:YES];
+    if (self.modWin)
+        [self.session sendScancode:0x5B extended:YES down:YES];
+
+    [self tapKey:code extended:extended];
+
+    if (self.modWin)
+        [self.session sendScancode:0x5B extended:YES down:NO];
+    if (self.modAlt)
+        [self.session sendScancode:0x38 extended:NO down:NO];
+    if (self.modCtrl)
+        [self.session sendScancode:0x1D extended:NO down:NO];
+    if (hadMods)
+        [self clearModifiers];
+}
+
+- (void)keyTapped:(UIButton *)sender {
+    NSInteger tag = sender.tag;
+    uint16_t code = (uint16_t)(tag & 0xFFFF);
+    BOOL extended = (tag & 0x10000) != 0;
+    [self sendKeyCode:code extended:extended];
+}
+
+- (void)keyFieldChanged:(UITextField *)tf {
+    if (tf.markedTextRange != nil)
+        return; // wait for IME commit
+    NSString *text = tf.text ?: @"";
+    NSString *prev = self.lastKeyText ?: @"";
+
+    if (text.length > prev.length) {
+        NSString *added = [text substringFromIndex:prev.length];
+        for (NSUInteger i = 0; i < added.length; i++) {
+            unichar ch = [added characterAtIndex:i];
+            if ((self.modCtrl || self.modAlt || self.modWin) && ch < 128) {
+                uint16_t sc = scancodeForChar(ch);
+                if (sc != 0) {
+                    [self sendKeyCode:sc extended:NO];
+                    continue;
+                }
+            }
+            [self.session sendUnicode:ch down:YES];
+            [self.session sendUnicode:ch down:NO];
+        }
+    } else if (text.length < prev.length) {
+        NSUInteger n = prev.length - text.length;
+        for (NSUInteger i = 0; i < n; i++)
+            [self tapKey:0x0E extended:NO];
+    }
+    self.lastKeyText = text;
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    [self tapKey:0x1C extended:NO];
+    textField.text = @"";
+    self.lastKeyText = @"";
+    return NO;
+}
+
+#pragma mark - Clipboard send
+
+- (void)sendClipboardTapped {
+    if (!self.bookmark.clipboardEnabled) {
+        [self alertWithTitle:@"剪贴板同步已关闭" message:@"这个电脑的“剪贴板同步”选项是关闭的。请回到列表点 (i) 打开该选项后再连接。"];
+        return;
+    }
+    NSString *text = [UIPasteboard generalPasteboard].string;
+    if (text.length == 0) {
+        [self alertWithTitle:@"本机剪贴板为空" message:@"先在 iPad 上复制一段文字，再点“发送剪贴板”。"];
+        return;
+    }
+    [self.session sendClipboardText:text];
+}
+
+#pragma mark - Gestures / mouse
+
+- (void)buildGestures {
+    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleDoubleTap:)];
+    doubleTap.numberOfTapsRequired = 2;
+    [self.screenView addGestureRecognizer:doubleTap];
+
+    UITapGestureRecognizer *single = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleSingleTap:)];
+    single.numberOfTapsRequired = 1;
+    [single requireGestureRecognizerToFail:doubleTap];
+    [self.screenView addGestureRecognizer:single];
+
+    // Press and hold: right click (context menu) at that point.
+    UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleLongPress:)];
+    longPress.minimumPressDuration = 0.45;
+    longPress.allowableMovement = 12;
+    longPress.numberOfTouchesRequired = 1;
+    longPress.delegate = self;
+    [self.screenView addGestureRecognizer:longPress];
+
+    // Two-finger drag: mouse wheel scroll.
+    UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleWheelPan:)];
+    wheel.minimumNumberOfTouches = 2;
+    wheel.maximumNumberOfTouches = 2;
+    wheel.delegate = self;
+    [self.screenView addGestureRecognizer:wheel];
+
+    // One-finger drag: left-button drag (select text, move windows).
+    UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDragPan:)];
+    drag.minimumNumberOfTouches = 1;
+    drag.maximumNumberOfTouches = 1;
+    drag.delegate = self;
+    [drag requireGestureRecognizerToFail:wheel];
+    [self.screenView addGestureRecognizer:drag];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
+    return NO;
+}
+
+- (void)handleDragPan:(UIPanGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.screenView];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+        [self sendMouseFlags:kLeftDown atPoint:p];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+        [self sendMouseFlags:kLeftUp atPoint:p];
+    }
+}
+
+- (void)handleSingleTap:(UITapGestureRecognizer *)g {
+    [self sendMouseClickAtPoint:[g locationInView:self.screenView] right:self.rightClickMode];
+    if (self.rightClickMode) {
+        self.rightClickMode = NO;
+        self.rightButton.selected = NO;
+    }
+}
+
+- (void)handleDoubleTap:(UITapGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self.screenView];
+    [self sendMouseClickAtPoint:p right:NO];
+    [self sendMouseClickAtPoint:p right:NO];
+}
+
+- (void)handleLongPress:(UILongPressGestureRecognizer *)g {
+    // Long press = right click at the finger position.
+    if (g.state == UIGestureRecognizerStateBegan)
+        [self sendMouseClickAtPoint:[g locationInView:self.screenView] right:YES];
+}
+
+- (void)handleWheelPan:(UIPanGestureRecognizer *)g {
+    static CGFloat lastY = 0;
+    CGPoint p = [g locationInView:self.screenView];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        lastY = p.y;
+        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+    } else if (g.state == UIGestureRecognizerStateChanged) {
+        CGFloat delta = lastY - p.y; // fingers moving up => delta > 0
+        if (delta > 12) {
+            [self sendMouseFlags:kWheelDown atPoint:p];
+            lastY = p.y;
+        } else if (delta < -12) {
+            [self sendMouseFlags:kWheelUp atPoint:p];
+            lastY = p.y;
+        }
+    }
+}
+
+- (void)sendMouseClickAtPoint:(CGPoint)p right:(BOOL)right {
+    // Move first: Windows only takes the new cursor position from a MOVE
+    // event (or a button event that has PTR_FLAGS_MOVE set).
+    [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+    [self sendMouseFlags:(right ? kRightDown : kLeftDown) | PTR_FLAGS_MOVE atPoint:p];
+    [self sendMouseFlags:(right ? kRightUp : kLeftUp) | PTR_FLAGS_MOVE atPoint:p];
+}
+
+// Convert a point in screenView coordinates to remote desktop coordinates
+// (the image is aspect-fit into screenView, matching kCAGravityResizeAspect).
+- (void)sendMouseFlags:(uint16_t)flags atPoint:(CGPoint)point {
+    CGRect b = self.screenView.bounds;
+    int rw = self.remoteW > 0 ? self.remoteW : 1024;
+    int rh = self.remoteH > 0 ? self.remoteH : 768;
+    CGFloat scale = MIN(b.size.width / rw, b.size.height / rh);
+    if (scale <= 0)
+        return;
+    CGFloat dw = rw * scale;
+    CGFloat dh = rh * scale;
+    CGFloat ox = (b.size.width - dw) / 2.0;
+    CGFloat oy = (b.size.height - dh) / 2.0;
+    CGFloat x = (point.x - ox) / scale;
+    CGFloat y = (point.y - oy) / scale;
+    x = MAX(0, MIN(rw - 1, x));
+    y = MAX(0, MIN(rh - 1, y));
+    [self.session sendMouseFlags:flags x:(uint16_t)lrintf((float)x) y:(uint16_t)lrintf((float)y)];
+}
+
+#pragma mark - Alerts
+
+- (void)alertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertView *av = [[UIAlertView alloc] initWithTitle:title message:message delegate:nil cancelButtonTitle:@"好" otherButtonTitles:nil];
+    [av show];
+}
+
+- (void)showFinishedAlertWithTitle:(NSString *)title message:(NSString *)message {
+    if (self.finished)
+        return;
+    self.finished = YES;
+    self.statusLabel.hidden = NO;
+    self.statusLabel.text = message;
+    UIAlertView *av = [[UIAlertView alloc] initWithTitle:title
+                                                 message:message
+                                                delegate:self
+                                       cancelButtonTitle:@"返回"
+                                       otherButtonTitles:nil];
+    av.tag = 1;
+    [av show];
+}
+
+- (void)alertView:(UIAlertView *)alertView clickedButtonAtIndex:(NSInteger)buttonIndex {
+    if (alertView.tag == 1)
+        [self leave];
+}
+
+- (void)leave {
+    [self.session disconnect];
+    self.session.delegate = nil;
+    if (self.navigationController) {
+        if (self.navigationController.topViewController == self)
+            [self.navigationController popViewControllerAnimated:YES];
+        else
+            [self.navigationController popToRootViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+#pragma mark - RDPSessionDelegate
+
+- (void)sessionDidConnect:(RDPSession *)session {
+    self.statusLabel.hidden = YES;
+}
+
+- (void)session:(RDPSession *)session didFailWithMessage:(NSString *)message {
+    [self showFinishedAlertWithTitle:@"连接失败" message:message];
+}
+
+- (void)sessionDidDisconnect:(RDPSession *)session message:(NSString *)message {
+    if (self.finished)
+        return;
+    [self showFinishedAlertWithTitle:@"连接已断开" message:message];
+}
+
+- (void)session:(RDPSession *)session didResizeToWidth:(int)width height:(int)height image:(CGImageRef)image {
+    self.remoteW = width;
+    self.remoteH = height;
+    self.screenView.layer.contents = (__bridge id)image;
+    self.statusLabel.hidden = YES;
+    self.finished = NO;
+}
+
+- (void)session:(RDPSession *)session didRenderImage:(CGImageRef)image {
+    self.screenView.layer.contents = (__bridge id)image;
+    if (!self.statusLabel.hidden)
+        self.statusLabel.hidden = YES;
+}
+
+- (void)session:(RDPSession *)session didReceiveClipboardText:(NSString *)text {
+    if (!self.bookmark.clipboardEnabled || text.length == 0)
+        return;
+    [UIPasteboard generalPasteboard].string = text;
+}
+
+@end

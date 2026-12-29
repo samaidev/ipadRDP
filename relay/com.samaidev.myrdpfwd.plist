@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.samaidev.myrdpfwd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/bin/myrdpfwd</string>
+		<string>127.0.0.1</string>
+		<string>8080</string>
+		<string>192.168.3.20</string>
+		<string>8080</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>HOME</key>
+		<string>/var/root</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/var/root/myrdpfwd.log</string>
+	<key>StandardErrorPath</key>
+	<string>/var/root/myrdpfwd.log</string>
+</dict>
+</plist>

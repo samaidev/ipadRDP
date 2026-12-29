@@ -1,77 +1,69 @@
 # iPadRDP
 
-A small native iOS app (home-screen icon, full screen, no Safari UI) that opens
-the myrdp web remote desktop. Target: **32-bit armv7, iOS 8+ — built and
-tested on an iPad 4 (iPad3,4) with iOS 10.3.4 (h3lix)**.
+A native standard RDP client for 32-bit iOS (iPad 4 / iOS 10, armv7), built on
+[FreeRDP](https://github.com/FreeRDP/FreeRDP) 2.11 (libfreerdp2 / libwinpr2).
 
-It is a thin Objective-C / UIKit wrapper around a `WKWebView`:
+It is **not** a web wrapper: it speaks the standard RDP protocol (default port
+3389, NLA/CredSSP, TLS, GDI updates) and connects to any Windows Remote Desktop
+host.
 
-- loads the myrdp URL full screen (status bar hidden, scroll/bounce off, idle
-  timer disabled so the screen stays on);
-- retries automatically when the server is unreachable, then asks for the URL;
-- the URL comes from (in order): the in-app prompt (saved in `NSUserDefaults`),
-  `/var/mobile/Media/ipadrdp.txt`, or `config.txt` inside the app bundle.
+## Features
 
-myrdp itself still runs on the PC that shares its desktop — that machine is the
-remote-desktop server. This app only replaces "open Safari and type the URL".
+- Bookmark list of computers: tap a row to connect, tap `(i)` to edit, swipe to
+  delete, `+` to add.
+- Per-computer settings: name, host/IP, port (default 3389), username,
+  password, domain, clipboard sync (on/off), ignore certificate checks (on/off).
+- Full-screen session:
+  - tap = left click, double tap = double click
+  - one-finger drag (or long press then move) = left-button drag
+  - two-finger drag = mouse wheel
+  - toolbar: keyboard, Ctrl/Alt/Win (sticky for the next key), Esc, Tab, Enter,
+    Backspace, Del, arrows, F4/F5, right-click toggle, send clipboard
+  - hidden text field with the system keyboard; typed text is sent as Unicode
+    input, Ctrl/Alt/Win + letter is sent as scancode
+- Clipboard (text only, when enabled): remote copy is written to the iPad
+  pasteboard; "发送剪贴板" sends the iPad's text to the remote clipboard.
 
 ## Layout
 
-```
-app/                       Objective-C sources (main, AppDelegate, RootViewController)
-icon/icon.png              1024x1024 master icon (wintomac makes the Icon*.png set)
-scripts/build-ios.sh       clang + legacy ld64 + wintomac -> dist/iPadRDP.ipa
-scripts/install-device.sh  scp the .ipa contents to a jailbroken iPad + uicache
-app/config.example.txt     example /var/mobile/Media/ipadrdp.txt
-```
+- `app/` - Objective-C (ARC) UIKit sources:
+  - `Bookmark` - model + NSUserDefaults storage
+  - `BookmarkListController`, `BookmarkEditorController` - computer list/editor
+  - `RDPSession` - FreeRDP bridge (connection thread, GDI framebuffer, input
+    event pipe, cliprdr text clipboard)
+  - `RDPSessionViewController` - display, gestures, toolbar, keyboard
+- `relay/` - optional `myrdpfwd` TCP forwarder used on the iPad for the old
+  aitun HTTP relay (kept for reference).
+- `scripts/` - build and install helpers.
+- `dist/iPadRDP.ipa` - built package.
 
-## Build on Windows (no Mac)
+## Building
 
-iOS 32-bit needs a linker that still emits armv7 Mach-O. LLVM's `ld64.lld` does
-not, so this project uses the old cctools `arm-apple-darwin11-ld.exe`
-(odcctools-809) from [coolstar/iOSToolchain4Win](https://github.com/coolstar/iOSToolchain4Win),
-driven by a modern clang for compiling against a real iOS 8.1 SDK (dylib stubs).
+Native dependencies for armv7 (built once, not in this repo):
 
-Toolchain pieces:
+- FreeRDP 2.11.7 configured with `-DIOS=ON -DBUILD_SHARED_LIBS=OFF
+  -DWITH_CLIENT=OFF -DWITH_CLIENT_COMMON=ON -DWITH_SERVER=OFF
+  -DWITH_CHANNELS=ON -DWITH_CLIENT_CHANNELS=ON -DBUILTIN_CHANNELS=ON
+  -DWITH_WINPR_TOOLS=OFF -DWITH_OPENSSL=ON -DWITH_MBEDTLS=OFF`
+  (static `libfreerdp2.a`, `libwinpr2.a`, `libfreerdp-client2.a` and channel libs)
+- OpenSSL 1.1.1w static armv7 (`Configure ios-cross no-shared no-asm no-tests`)
+- zlib static armv7
 
-| Piece | Where |
-| --- | --- |
-| `clang` | LLVM 19 `clang.exe` (any recent LLVM with armv7-apple-ios works) |
-| `arm-apple-darwin11-ld.exe` + DLLs | `extern/arm-apple-darwin11-ld.exe` and `extern/*.dll` in coolstar/iOSToolchain4Win |
-| Headers SDK | `iPhoneOS10.3.sdk` (e.g. [theos/sdks](https://github.com/theos/sdks)) |
-| Link SDK (real `.dylib` stubs) | `iPhoneOS8.1.sdk` (e.g. [itsMaz1n/ios-sdk](https://github.com/itsMaz1n/ios-sdk)) |
-| `wintomac` | [samaidev/wintomac](https://github.com/samaidev/wintomac) |
+Then:
 
 ```sh
-CLANG=/path/to/llvm/bin/clang \
-IOS_HEADERS_SDK=/path/to/iPhoneOS10.3.sdk \
-IOS_LINK_SDK=/path/to/iPhoneOS8.1.sdk \
-LD64=/path/to/arm-apple-darwin11-ld.exe \
-WINTOMAC=/path/to/wintomac \
+CLANG=clang IOS_HEADERS_SDK=/path/iPhoneOS10.3.sdk IOS_LINK_SDK=/path/iPhoneOS8.1.sdk \
+LD64=/path/ld64.exe WINTOMAC=/path/wintomac \
+FREERDP_SRC=/path/FreeRDP-2.11.7 FREERDP_BUILD=/path/freerdp-build \
+OPENSSL_ROOT=/path/openssl-root ZLIB_ROOT=/path/zlib-root \
 bash scripts/build-ios.sh
 ```
 
-This produces `dist/iPadRDP.ipa` (`Payload/iPadRDP.app`, armv7, ldid-signed,
-Info.plist + `Icon*.png` written by `wintomac ios`).
+`scripts/upload-chunks.sh <local-file> <remote-path>` uploads a file to the
+iPad over the aitun tunnel in chunks (long single `scp` transfers drop through
+the tunnel).
 
-## Install on a jailbroken iPad
+## License
 
-```sh
-IPAD=root@<ipad-ip> URL='https://ipad4.aitun.cc/?t=TOKEN' \
-  bash scripts/install-device.sh
-```
-
-The script copies the app into `/Applications/iPadRDP.app`, writes the URL to
-`/var/mobile/Media/ipadrdp.txt` and runs `uicache`. Tap **iPadRDP** on the home
-screen afterwards.
-
-`https` is required by iOS App Transport Security; use the public tunnel URL
-(or add an ATS exception to Info.plist yourself if you need plain `http` on a
-LAN).
-
-## Notes
-
-- The app bundle is ad-hoc signed (`ldid`-style); it runs on jailbroken devices
-  (tested with h3lix), not on stock iOS.
-- Re-sign the executable and re-run `wintomac ios` if you change the sources.
-- License: MIT.
+The app code is under the MIT license (see `LICENSE`). `RDPSession.m` adapts
+parts of the FreeRDP iOS client (MPL 2.0) and links FreeRDP (Apache 2.0).

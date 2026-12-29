@@ -1,4 +1,0 @@
-# Copy this file to /var/mobile/Media/ipadrdp.txt on the device.
-# The first non-empty, non-# line is the myrdp URL loaded at launch.
-# Public tunnel (https required by iOS App Transport Security):
-https://ipad4.aitun.cc/?t=TOKEN
