@@ -2,6 +2,7 @@
 #import "Bookmark.h"
 #import "BookmarkEditorController.h"
 #import "RDPSessionViewController.h"
+#import "RDPSessionManager.h"
 
 @interface BookmarkListController ()
 @property (nonatomic, strong) NSMutableArray *bookmarks;
@@ -101,7 +102,10 @@
     Bookmark *b = self.bookmarks[indexPath.row];
     if (b.host.length == 0)
         return;
-    RDPSessionViewController *vc = [[RDPSessionViewController alloc] initWithBookmark:b];
+    RDPSessionEntry *entry = [[RDPSessionManager shared] entryForBookmark:b];
+    if (!entry)
+        return;
+    RDPSessionViewController *vc = [[RDPSessionViewController alloc] initWithEntry:entry];
     [self.navigationController pushViewController:vc animated:YES];
 }
 

@@ -1,5 +1,6 @@
 #import "RDPSessionViewController.h"
 #import "RDPSession.h"
+#import <unistd.h>
 
 #define PTR_FLAGS_MOVE 0x0800
 #define PTR_FLAGS_DOWN 0x8000
@@ -18,7 +19,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
 @interface RDPSessionViewController () <RDPSessionDelegate, UIGestureRecognizerDelegate, UITextFieldDelegate, UIAlertViewDelegate>
 @property (nonatomic, strong) Bookmark *bookmark;
-@property (nonatomic, strong) RDPSession *session;
+@property (nonatomic, strong) RDPSessionEntry *entry;
+@property (nonatomic, strong) RDPSession *session; // entry.session, weak-ish convenience
 @property (nonatomic, strong) UIView *screenView;        // shows the remote framebuffer
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIScrollView *toolbar;
@@ -34,6 +36,7 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, assign) BOOL modCtrl;
 @property (nonatomic, assign) BOOL modAlt;
 @property (nonatomic, assign) BOOL modWin;
+@property (nonatomic, strong) dispatch_queue_t mouseQueue; // serializes click sequences
 @property (nonatomic, copy) NSString *lastKeyText;
 @property (nonatomic, assign) BOOL finished;             // alert already shown / leaving
 @end
@@ -46,6 +49,15 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
         _bookmark = bookmark;
         _remoteW = 1024;
         _remoteH = 768;
+        _mouseQueue = dispatch_queue_create("com.samaidev.ipadrdp.mouse", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
+
+- (instancetype)initWithEntry:(RDPSessionEntry *)entry {
+    self = [self initWithBookmark:entry.bookmark];
+    if (self) {
+        _entry = entry;
     }
     return self;
 }
@@ -72,12 +84,12 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
     self.navigationItem.hidesBackButton = YES;
     self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"断开" style:UIBarButtonItemStylePlain target:self action:@selector(disconnectTapped)];
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeSessionTapped)];
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"键盘" style:UIBarButtonItemStylePlain target:self action:@selector(toggleKeyboard)];
 
     self.screenView = [[UIView alloc] initWithFrame:self.view.bounds];
-    self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     self.screenView.backgroundColor = [UIColor blackColor];
     self.screenView.layer.contentsGravity = kCAGravityResizeAspect;
     self.screenView.layer.backgroundColor = [UIColor blackColor].CGColor;
@@ -120,35 +132,47 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
     [UIApplication sharedApplication].idleTimerDisabled = YES;
 
-    CGSize screen = [UIScreen mainScreen].bounds.size;
-    CGSize desktop = CGSizeMake(MAX(screen.width, screen.height), MIN(screen.width, screen.height));
-    self.session = [[RDPSession alloc] initWithBookmark:self.bookmark screenSize:desktop];
+    self.session = self.entry.session;
     if (!self.session) {
         [self showFinishedAlertWithTitle:@"无法启动连接" message:@"连接参数无效，请检查地址和端口。"];
         return;
     }
-    self.session.delegate = self;
-    [self.session start];
+    self.remoteW = self.entry.remoteW > 0 ? self.entry.remoteW : 1024;
+    self.remoteH = self.entry.remoteH > 0 ? self.entry.remoteH : 768;
+    if (self.entry.image) {
+        self.screenView.layer.contents = (__bridge id)self.entry.image;
+        self.statusLabel.hidden = YES;
+    } else if (self.entry.ended && self.entry.errorMessage.length > 0) {
+        self.statusLabel.text = self.entry.errorMessage;
+    }
+    self.entry.observer = self;
+    self.finished = self.entry.ended;
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(pasteboardChanged:)
+                                                 name:UIPasteboardChangedNotification
+                                               object:nil];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    // Avoid an accidental swipe-pop that would drop the session.
+    // Avoid an accidental swipe-pop that would drop the session screen.
     self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+    [self syncClipboardToSession];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.keyField resignFirstResponder];
     [UIApplication sharedApplication].idleTimerDisabled = NO;
+    if (self.entry.observer == self)
+        self.entry.observer = nil;
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
-    if (self.isMovingFromParentViewController || self.isBeingDismissed) {
-        [self.session disconnect];
-        self.session.delegate = nil;
-    }
+    // The connection stays alive (minimize); only closeSessionTapped or an
+    // explicit disconnect ends it.
 }
 
 - (void)dealloc {
@@ -165,9 +189,13 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 - (void)layoutToolbar {
     CGRect b = self.view.bounds;
     CGFloat h = 44;
-    self.toolbar.frame = CGRectMake(0, b.size.height - self.keyboardHeight - h, b.size.width, h);
-    // Keep the keyboard field reachable even while the toolbar is covered.
-    self.screenView.frame = b;
+    CGFloat toolY = b.size.height - self.keyboardHeight - h;
+    self.toolbar.frame = CGRectMake(0, toolY, b.size.width, h);
+    // Keep the remote desktop below the navigation bar and above the toolbar
+    // (and the keyboard), so bars never cover the remote window title bar.
+    CGFloat top = self.topLayoutGuide.length;
+    self.screenView.frame = CGRectMake(0, top, b.size.width, MAX(0, toolY - top));
+    self.statusLabel.frame = self.screenView.frame;
 }
 
 - (UIButton *)addButtonTitle:(NSString *)title action:(SEL)action toX:(CGFloat)x {
@@ -203,6 +231,11 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
     UIButton *kb = [self addButtonTitle:@"键盘" action:@selector(toggleKeyboard) toX:x];
     x = CGRectGetMaxX(kb.frame) + 4;
+
+    UIButton *closeBtn = [self addButtonTitle:@"关闭" action:@selector(closeSessionTapped) toX:x];
+    x = CGRectGetMaxX(closeBtn.frame) + 4;
+    UIButton *minBtn = [self addButtonTitle:@"最小化" action:@selector(minimizeTapped) toX:x];
+    x = CGRectGetMaxX(minBtn.frame) + 4;
 
     self.ctrlButton = [self addButtonTitle:@"Ctrl" action:@selector(toggleCtrl) toX:x];
     x = CGRectGetMaxX(self.ctrlButton.frame) + 4;
@@ -258,9 +291,47 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
         [self.keyField becomeFirstResponder];
 }
 
-- (void)disconnectTapped {
-    [self.session disconnect];
-    self.navigationItem.leftBarButtonItem.enabled = NO;
+- (void)closeSessionTapped {
+    [self closeSession];
+}
+
+- (void)minimizeTapped {
+    // Keep the connection, go back to the computer list.
+    if (self.entry.observer == self)
+        self.entry.observer = nil;
+    [self.navigationController popToRootViewControllerAnimated:YES];
+}
+
+- (void)closeSession {
+    RDPSessionEntry *entry = self.entry;
+    if (self.entry.observer == self)
+        self.entry.observer = nil;
+    self.session = nil;
+    [[RDPSessionManager shared] closeEntry:entry];
+    if (self.navigationController) {
+        if (self.navigationController.topViewController == self)
+            [self.navigationController popViewControllerAnimated:YES];
+        else
+            [self.navigationController popToRootViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+#pragma mark - Clipboard sync
+
+- (void)syncClipboardToSession {
+    if (!self.bookmark.clipboardEnabled || !self.session)
+        return;
+    NSString *text = [UIPasteboard generalPasteboard].string;
+    if (text.length > 0)
+        [self.session sendClipboardText:text];
+}
+
+- (void)pasteboardChanged:(NSNotification *)note {
+    if (self.view.window == nil)
+        return;
+    [self syncClipboardToSession];
 }
 
 #pragma mark - Modifier buttons
@@ -484,22 +555,32 @@ static uint16_t scancodeForChar(unichar ch) {
 }
 
 - (void)sendMouseClickAtPoint:(CGPoint)p right:(BOOL)right {
-    // Move first: Windows only takes the new cursor position from a MOVE
-    // event (or a button event that has PTR_FLAGS_MOVE set).
-    [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
-    [self sendMouseFlags:(right ? kRightDown : kLeftDown) | PTR_FLAGS_MOVE atPoint:p];
-    [self sendMouseFlags:(right ? kRightUp : kLeftUp) | PTR_FLAGS_MOVE atPoint:p];
+    // Button events must NOT carry PTR_FLAGS_MOVE. Windows handles the
+    // title bar min/max/close buttons in the non-client area and treats a
+    // button event with the MOVE bit as a hover move only. Send a separate
+    // MOVE first, then DOWN and UP with a small gap so Windows can hit-test.
+    uint16_t rx = 0, ry = 0;
+    if (![self remoteX:&rx y:&ry forPoint:p])
+        return;
+    RDPSession *session = self.session;
+    dispatch_async(self.mouseQueue, ^{
+        [session sendMouseFlags:PTR_FLAGS_MOVE x:rx y:ry];
+        usleep(20000);
+        [session sendMouseFlags:(right ? kRightDown : kLeftDown) x:rx y:ry];
+        usleep(30000);
+        [session sendMouseFlags:(right ? kRightUp : kLeftUp) x:rx y:ry];
+    });
 }
 
 // Convert a point in screenView coordinates to remote desktop coordinates
 // (the image is aspect-fit into screenView, matching kCAGravityResizeAspect).
-- (void)sendMouseFlags:(uint16_t)flags atPoint:(CGPoint)point {
+- (BOOL)remoteX:(uint16_t *)outX y:(uint16_t *)outY forPoint:(CGPoint)point {
     CGRect b = self.screenView.bounds;
     int rw = self.remoteW > 0 ? self.remoteW : 1024;
     int rh = self.remoteH > 0 ? self.remoteH : 768;
     CGFloat scale = MIN(b.size.width / rw, b.size.height / rh);
     if (scale <= 0)
-        return;
+        return NO;
     CGFloat dw = rw * scale;
     CGFloat dh = rh * scale;
     CGFloat ox = (b.size.width - dw) / 2.0;
@@ -508,7 +589,16 @@ static uint16_t scancodeForChar(unichar ch) {
     CGFloat y = (point.y - oy) / scale;
     x = MAX(0, MIN(rw - 1, x));
     y = MAX(0, MIN(rh - 1, y));
-    [self.session sendMouseFlags:flags x:(uint16_t)lrintf((float)x) y:(uint16_t)lrintf((float)y)];
+    *outX = (uint16_t)lrintf((float)x);
+    *outY = (uint16_t)lrintf((float)y);
+    return YES;
+}
+
+- (void)sendMouseFlags:(uint16_t)flags atPoint:(CGPoint)point {
+    uint16_t x = 0, y = 0;
+    if (![self remoteX:&x y:&y forPoint:point])
+        return;
+    [self.session sendMouseFlags:flags x:x y:y];
 }
 
 #pragma mark - Alerts
@@ -539,8 +629,11 @@ static uint16_t scancodeForChar(unichar ch) {
 }
 
 - (void)leave {
-    [self.session disconnect];
-    self.session.delegate = nil;
+    if (self.entry.observer == self)
+        self.entry.observer = nil;
+    RDPSessionEntry *entry = self.entry;
+    if (entry.ended)
+        [[RDPSessionManager shared] closeEntry:entry];
     if (self.navigationController) {
         if (self.navigationController.topViewController == self)
             [self.navigationController popViewControllerAnimated:YES];
@@ -555,6 +648,7 @@ static uint16_t scancodeForChar(unichar ch) {
 
 - (void)sessionDidConnect:(RDPSession *)session {
     self.statusLabel.hidden = YES;
+    [self syncClipboardToSession];
 }
 
 - (void)session:(RDPSession *)session didFailWithMessage:(NSString *)message {
@@ -582,9 +676,7 @@ static uint16_t scancodeForChar(unichar ch) {
 }
 
 - (void)session:(RDPSession *)session didReceiveClipboardText:(NSString *)text {
-    if (!self.bookmark.clipboardEnabled || text.length == 0)
-        return;
-    [UIPasteboard generalPasteboard].string = text;
+    // Handled by RDPSessionManager (writes the shared iPad pasteboard).
 }
 
 @end

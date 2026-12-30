@@ -1,8 +1,9 @@
 #import <UIKit/UIKit.h>
-#import "Bookmark.h"
+#import "RDPSessionManager.h"
 
-// Full-screen RDP session: shows the remote desktop, maps touch to mouse,
-// provides a toolbar + hidden text field for keyboard input and clipboard.
+// Full-screen RDP session screen: shows the remote desktop, maps touch to
+// mouse, provides a toolbar + hidden text field for keyboard input and
+// clipboard. Close disconnects; minimize keeps the connection alive.
 @interface RDPSessionViewController : UIViewController
-- (instancetype)initWithBookmark:(Bookmark *)bookmark;
+- (instancetype)initWithEntry:(RDPSessionEntry *)entry;
 @end

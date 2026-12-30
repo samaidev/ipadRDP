@@ -50,7 +50,7 @@ CFLAGS=(-target armv7-apple-ios8.0 -isysroot "$IOS_HEADERS_SDK" -fobjc-arc -O2 -
   -I"$OPENSSL_ROOT/include")
 
 SOURCES=(main AppDelegate Bookmark BookmarkEditorController BookmarkListController
-  RDPSession RDPSessionViewController)
+  RDPSession RDPSessionManager RDPSessionViewController)
 
 OBJS=()
 for f in "${SOURCES[@]}"; do
