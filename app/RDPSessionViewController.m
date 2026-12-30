@@ -49,6 +49,11 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, assign) BOOL landscapeTools;       // toolbar shown in landscape
 @property (nonatomic, assign) int requestedW;            // last desktop size requested from the server
 @property (nonatomic, assign) int requestedH;
+@property (nonatomic, strong) UIBarButtonItem *kbItem;
+@property (nonatomic, strong) UIBarButtonItem *minItem;
+@property (nonatomic, strong) UIBarButtonItem *closeItem;
+@property (nonatomic, copy) NSArray *switchEntries;       // other live connections shown in the nav bar
+@property (nonatomic, copy) NSArray *switchItems;
 @end
 
 @implementation RDPSessionViewController
@@ -95,14 +100,18 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     self.title = [self.bookmark displayName];
 
     self.navigationItem.hidesBackButton = YES;
-    // Right side, left to right: 键盘 | 最小化 | 关闭.
-    UIBarButtonItem *kbItem =
+    // Right side, left to right: 键盘 | 最小化 | 关闭 | other live connections.
+    self.kbItem =
         [[UIBarButtonItem alloc] initWithTitle:@"键盘" style:UIBarButtonItemStylePlain target:self action:@selector(toggleKeyboard)];
-    UIBarButtonItem *minItem =
+    self.minItem =
         [[UIBarButtonItem alloc] initWithTitle:@"最小化" style:UIBarButtonItemStylePlain target:self action:@selector(minimizeTapped)];
-    UIBarButtonItem *closeItem =
+    self.closeItem =
         [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeSessionTapped)];
-    self.navigationItem.rightBarButtonItems = @[closeItem, minItem, kbItem];
+    [self rebuildNavButtons];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(sessionsChanged)
+                                                 name:RDPSessionManagerDidChangeNotification
+                                               object:nil];
 
     self.screenView = [[UIView alloc] initWithFrame:self.view.bounds];
     self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -183,11 +192,81 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
                                                object:nil];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self rebuildNavButtons];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     // Avoid an accidental swipe-pop that would drop the session screen.
     self.navigationController.interactivePopGestureRecognizer.enabled = NO;
     [self syncClipboardToSession];
+}
+
+- (void)sessionsChanged {
+    if ([NSThread isMainThread]) {
+        [self rebuildNavButtons];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self rebuildNavButtons];
+        });
+    }
+}
+
+// Nav bar buttons: after 关闭, one button per other live connection. Tapping a
+// button switches to that remote desktop.
+- (void)rebuildNavButtons {
+    NSMutableArray *others = [NSMutableArray array];
+    for (RDPSessionEntry *e in [[RDPSessionManager shared] activeEntries]) {
+        if (e == self.entry || e.ended)
+            continue;
+        [others addObject:e];
+    }
+    [others sortUsingComparator:^NSComparisonResult(RDPSessionEntry *a, RDPSessionEntry *b) {
+        return [[a.bookmark displayName] localizedCompare:[b.bookmark displayName]];
+    }];
+    NSMutableArray *items = [NSMutableArray array];
+    for (RDPSessionEntry *e in others) {
+        UIBarButtonItem *it = [[UIBarButtonItem alloc] initWithTitle:[e.bookmark displayName]
+                                                              style:UIBarButtonItemStylePlain
+                                                             target:self
+                                                             action:@selector(switchEntryTapped:)];
+        [items addObject:it];
+    }
+    self.switchEntries = others;
+    self.switchItems = items;
+    // rightBarButtonItems is right to left, so reverse the other computers:
+    // visually 键盘 | 最小化 | 关闭 | 电脑A | 电脑B ...
+    NSMutableArray *right = [NSMutableArray array];
+    for (NSUInteger i = items.count; i > 0; i--)
+        [right addObject:items[i - 1]];
+    [right addObject:self.closeItem];
+    [right addObject:self.minItem];
+    [right addObject:self.kbItem];
+    self.navigationItem.rightBarButtonItems = right;
+}
+
+- (void)switchEntryTapped:(UIBarButtonItem *)sender {
+    NSUInteger idx = [self.switchItems indexOfObjectIdenticalTo:sender];
+    if (idx == NSNotFound || idx >= self.switchEntries.count)
+        return;
+    RDPSessionEntry *entry = self.switchEntries[idx];
+    if (!entry || entry.ended) {
+        [self rebuildNavButtons];
+        return;
+    }
+    RDPSessionViewController *vc = [[RDPSessionViewController alloc] initWithEntry:entry];
+    UINavigationController *nav = self.navigationController;
+    if (!nav) {
+        [self presentViewController:vc animated:YES completion:nil];
+        return;
+    }
+    UIViewController *root = nav.viewControllers.firstObject;
+    if (root && root != self)
+        [nav setViewControllers:@[root, vc] animated:YES];
+    else
+        [nav setViewControllers:@[vc] animated:YES];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {

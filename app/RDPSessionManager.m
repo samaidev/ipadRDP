@@ -88,6 +88,15 @@ NSString * const RDPSessionManagerDidChangeNotification = @"RDPSessionManagerDid
     return entry != nil && !entry.ended;
 }
 
+- (NSArray *)activeEntries {
+    NSMutableArray *list = [NSMutableArray array];
+    for (RDPSessionEntry *e in self.entries.allValues) {
+        if (!e.ended)
+            [list addObject:e];
+    }
+    return list;
+}
+
 - (void)forgetEntry:(RDPSessionEntry *)entry {
     NSString *found = nil;
     for (NSString *k in self.entries) {

@@ -37,6 +37,9 @@
 // YES while this computer has a live connection (connecting or connected).
 - (BOOL)isBookmarkActive:(Bookmark *)bookmark;
 
+// All live connections (connecting or connected), including the visible one.
+- (NSArray *)activeEntries;
+
 // Posted when a connection starts, connects, fails or ends.
 extern NSString * const RDPSessionManagerDidChangeNotification;
 
