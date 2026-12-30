@@ -1,6 +1,8 @@
 #import "RDPSessionManager.h"
 #import <UIKit/UIKit.h>
 
+NSString * const RDPSessionManagerDidChangeNotification = @"RDPSessionManagerDidChangeNotification";
+
 @interface RDPSessionEntry ()
 @property (nonatomic, strong, readwrite) RDPSession *session;
 @end
@@ -75,7 +77,15 @@
     self.entries[key] = entry;
     session.delegate = self;
     [session start];
+    [[NSNotificationCenter defaultCenter] postNotificationName:RDPSessionManagerDidChangeNotification object:nil];
     return entry;
+}
+
+- (BOOL)isBookmarkActive:(Bookmark *)bookmark {
+    if (!bookmark)
+        return NO;
+    RDPSessionEntry *entry = self.entries[[self keyForBookmark:bookmark]];
+    return entry != nil && !entry.ended;
 }
 
 - (void)forgetEntry:(RDPSessionEntry *)entry {
@@ -98,6 +108,7 @@
     [self forgetEntry:entry];
     entry.session.delegate = nil;
     [entry.session disconnect];
+    [[NSNotificationCenter defaultCenter] postNotificationName:RDPSessionManagerDidChangeNotification object:nil];
 }
 
 #pragma mark - RDPSessionDelegate
@@ -107,6 +118,7 @@
     if (!entry)
         return;
     entry.connected = YES;
+    [[NSNotificationCenter defaultCenter] postNotificationName:RDPSessionManagerDidChangeNotification object:nil];
     [entry.observer sessionDidConnect:session];
 }
 
@@ -117,6 +129,7 @@
     entry.ended = YES;
     entry.errorMessage = message;
     [self forgetEntry:entry];
+    [[NSNotificationCenter defaultCenter] postNotificationName:RDPSessionManagerDidChangeNotification object:nil];
     [entry.observer session:session didFailWithMessage:message];
 }
 
@@ -128,6 +141,7 @@
     entry.errorMessage = message;
     entry.connected = NO;
     [self forgetEntry:entry];
+    [[NSNotificationCenter defaultCenter] postNotificationName:RDPSessionManagerDidChangeNotification object:nil];
     [entry.observer sessionDidDisconnect:session message:message];
 }
 

@@ -33,6 +33,16 @@
     self.emptyLabel.text = @"还没有电脑。\n点右上角的 + 添加电脑（IP 地址、用户名、密码、端口 3389）。";
     self.emptyLabel.hidden = self.bookmarks.count > 0;
     [self.view addSubview:self.emptyLabel];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(sessionsChanged) name:RDPSessionManagerDidChangeNotification object:nil];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)sessionsChanged {
+    [self.tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -89,7 +99,16 @@
         cell.accessoryType = UITableViewCellAccessoryDetailDisclosureButton;
     }
     Bookmark *b = self.bookmarks[indexPath.row];
-    cell.textLabel.text = [b displayName];
+    if ([[RDPSessionManager shared] isBookmarkActive:b]) {
+        // Blue dot = this computer has a live connection (connecting or connected).
+        NSMutableAttributedString *s = [[NSMutableAttributedString alloc] initWithString:@"\u25CF " attributes:@{NSForegroundColorAttributeName: [UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:1.0]}];
+        [s appendAttributedString:[[NSAttributedString alloc] initWithString:[b displayName] attributes:@{NSForegroundColorAttributeName: [UIColor blackColor]}]];
+        cell.textLabel.attributedText = s;
+    } else {
+        cell.textLabel.textColor = [UIColor blackColor];
+        cell.textLabel.attributedText = nil;
+        cell.textLabel.text = [b displayName];
+    }
     cell.detailTextLabel.text = [NSString stringWithFormat:@"%@%@@%@:%ld", b.domain.length ? [b.domain stringByAppendingString:@"\\"] : @"",
                                                            b.username.length ? b.username : @"(无用户名)", b.host, (long)b.port];
     return cell;

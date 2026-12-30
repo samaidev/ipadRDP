@@ -39,6 +39,12 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, strong) dispatch_queue_t mouseQueue; // serializes click sequences
 @property (nonatomic, copy) NSString *lastKeyText;
 @property (nonatomic, assign) BOOL finished;             // alert already shown / leaving
+@property (nonatomic, strong) UIPanGestureRecognizer *dragGesture;
+@property (nonatomic, strong) UIPanGestureRecognizer *wheelGesture;
+@property (nonatomic, strong) UILongPressGestureRecognizer *longPressGesture;
+@property (nonatomic, assign) CGPoint longPressStart;
+@property (nonatomic, assign) CGPoint wheelLast;
+@property (nonatomic, assign) CGFloat wheelRemainder; // points not yet sent as a wheel notch
 @end
 
 @implementation RDPSessionViewController
@@ -502,6 +508,7 @@ static uint16_t scancodeForChar(unichar ch) {
     longPress.numberOfTouchesRequired = 1;
     longPress.delegate = self;
     [self.screenView addGestureRecognizer:longPress];
+    self.longPressGesture = longPress;
 
     // Two-finger drag: mouse wheel scroll.
     UIPanGestureRecognizer *wheel = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleWheelPan:)];
@@ -509,25 +516,47 @@ static uint16_t scancodeForChar(unichar ch) {
     wheel.maximumNumberOfTouches = 2;
     wheel.delegate = self;
     [self.screenView addGestureRecognizer:wheel];
+    self.wheelGesture = wheel;
+
+    // A hold without much movement is a right click, not a left-button drag.
+    // Make tap and one-finger drag wait until the long press fails (finger
+    // moves more than allowableMovement) so the two never mix.
+    [single requireGestureRecognizerToFail:longPress];
 
     // One-finger drag: left-button drag (select text, move windows).
+    // Do NOT make this wait for the two-finger wheel to fail: while one finger
+    // is down the wheel recognizer stays possible (it is waiting for a second
+    // finger) and never fails, which blocked the drag completely.
     UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDragPan:)];
     drag.minimumNumberOfTouches = 1;
     drag.maximumNumberOfTouches = 1;
     drag.delegate = self;
-    [drag requireGestureRecognizerToFail:wheel];
+    [drag requireGestureRecognizerToFail:longPress];
     [self.screenView addGestureRecognizer:drag];
+    self.dragGesture = drag;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g1 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)g2 {
     return NO;
 }
 
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    // Two fingers on the screen: scroll, never drag.
+    if (g == self.dragGesture)
+        return self.wheelGesture.numberOfTouches < 2;
+    return YES;
+}
+
 - (void)handleDragPan:(UIPanGestureRecognizer *)g {
     CGPoint p = [g locationInView:self.screenView];
     if (g.state == UIGestureRecognizerStateBegan) {
+        // The pan only starts after the finger moved past the long-press
+        // allowance. Start the left-button press where the finger touched.
+        CGPoint t = [g translationInView:self.screenView];
+        CGPoint start = CGPointMake(p.x - t.x, p.y - t.y);
+        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:start];
+        [self sendMouseFlags:kLeftDown atPoint:start];
         [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
-        [self sendMouseFlags:kLeftDown atPoint:p];
     } else if (g.state == UIGestureRecognizerStateChanged) {
         [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
     } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
@@ -551,26 +580,43 @@ static uint16_t scancodeForChar(unichar ch) {
 }
 
 - (void)handleLongPress:(UILongPressGestureRecognizer *)g {
-    // Long press = right click at the finger position.
-    if (g.state == UIGestureRecognizerStateBegan)
-        [self sendMouseClickAtPoint:[g locationInView:self.screenView] right:YES];
+    // Long press = right click at the finger position. Fire on release, and
+    // only if the finger stayed still; a hold-and-drag sends no right click.
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.longPressStart = [g locationInView:self.screenView];
+    } else if (g.state == UIGestureRecognizerStateEnded) {
+        CGPoint p = [g locationInView:self.screenView];
+        CGFloat dx = p.x - self.longPressStart.x;
+        CGFloat dy = p.y - self.longPressStart.y;
+        if (dx * dx + dy * dy <= 12.0 * 12.0)
+            [self sendMouseClickAtPoint:self.longPressStart right:YES];
+    }
 }
 
 - (void)handleWheelPan:(UIPanGestureRecognizer *)g {
-    static CGFloat lastY = 0;
+    // One wheel notch per kScrollStep points of finger travel. A larger step
+    // makes slower scrolling; the remainder carries over so slow moves count.
+    static const CGFloat kScrollStep = 36.0;
     CGPoint p = [g locationInView:self.screenView];
     if (g.state == UIGestureRecognizerStateBegan) {
-        lastY = p.y;
-        [self sendMouseFlags:PTR_FLAGS_MOVE atPoint:p];
+        self.wheelLast = p;
+        self.wheelRemainder = 0;
     } else if (g.state == UIGestureRecognizerStateChanged) {
-        CGFloat delta = lastY - p.y; // fingers moving up => delta > 0
-        if (delta > 12) {
-            [self sendMouseFlags:kWheelDown atPoint:p];
-            lastY = p.y;
-        } else if (delta < -12) {
+        CGFloat dy = p.y - self.wheelLast.y; // fingers moving down => dy > 0
+        self.wheelLast = p;
+        if (dy == 0)
+            return;
+        self.wheelRemainder += dy;
+        while (self.wheelRemainder >= kScrollStep) {
             [self sendMouseFlags:kWheelUp atPoint:p];
-            lastY = p.y;
+            self.wheelRemainder -= kScrollStep;
         }
+        while (self.wheelRemainder <= -kScrollStep) {
+            [self sendMouseFlags:kWheelDown atPoint:p];
+            self.wheelRemainder += kScrollStep;
+        }
+    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+        self.wheelRemainder = 0;
     }
 }
 

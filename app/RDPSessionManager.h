@@ -34,4 +34,10 @@
 // Closes the connection completely and forgets the entry.
 - (void)closeEntry:(RDPSessionEntry *)entry;
 
+// YES while this computer has a live connection (connecting or connected).
+- (BOOL)isBookmarkActive:(Bookmark *)bookmark;
+
+// Posted when a connection starts, connects, fails or ends.
+extern NSString * const RDPSessionManagerDidChangeNotification;
+
 @end
