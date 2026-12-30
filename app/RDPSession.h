@@ -32,3 +32,6 @@
 - (void)sendClipboardText:(NSString *)text;
 
 @end
+
+// Writes one line to the debug log in the app's temp directory.
+void IPadRDPDebugLog(NSString *message);

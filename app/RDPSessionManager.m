@@ -165,11 +165,17 @@ NSString * const RDPSessionManagerDidChangeNotification = @"RDPSessionManagerDid
 
 - (void)session:(RDPSession *)session didReceiveClipboardText:(NSString *)text {
     RDPSessionEntry *entry = [self entryForSession:session];
-    if (!entry || !entry.bookmark.clipboardEnabled || text.length == 0)
+    if (!entry || !entry.bookmark.clipboardEnabled || text.length == 0) {
+        IPadRDPDebugLog([NSString stringWithFormat:@"clip: manager drop remote text (entry=%d enabled=%d len=%lu)",
+                                                   entry != nil, entry ? (int)entry.bookmark.clipboardEnabled : 0,
+                                                   (unsigned long)text.length]);
         return;
+    }
     // Shared iPad pasteboard: copy on computer A, switch to computer B and the
     // text is pushed to B when its screen opens (or via 发送剪贴板).
     [UIPasteboard generalPasteboard].string = text;
+    IPadRDPDebugLog([NSString stringWithFormat:@"clip: remote text set on iPad pasteboard len=%lu",
+                                               (unsigned long)text.length]);
     [entry.observer session:session didReceiveClipboardText:text];
 }
 

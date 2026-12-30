@@ -45,6 +45,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, assign) CGPoint longPressStart;
 @property (nonatomic, assign) CGPoint wheelLast;
 @property (nonatomic, assign) CGFloat wheelRemainder; // points not yet sent as a wheel notch
+@property (nonatomic, strong) UIButton *toolsButton;     // landscape: show/hide the bottom toolbar
+@property (nonatomic, assign) BOOL landscapeTools;       // toolbar shown in landscape
 @end
 
 @implementation RDPSessionViewController
@@ -119,6 +121,19 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     [self buildToolbar];
     [self buildGestures];
 
+    // Landscape shows the remote desktop edge to edge (the iPad 4 screen is
+    // 1024x768, the same 4:3 as the remote session). This small tab brings the
+    // bottom toolbar back when it is hidden.
+    self.toolsButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.toolsButton setTitle:@"工具" forState:UIControlStateNormal];
+    self.toolsButton.titleLabel.font = [UIFont systemFontOfSize:14];
+    [self.toolsButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.toolsButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    self.toolsButton.layer.cornerRadius = 6;
+    self.toolsButton.hidden = YES;
+    [self.toolsButton addTarget:self action:@selector(toggleLandscapeTools) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.toolsButton];
+
     // Invisible text field: becomes first responder so the iPad keyboard shows up.
     self.keyField = [[UITextField alloc] initWithFrame:CGRectMake(self.view.bounds.size.width / 2, 80, 2, 2)];
     self.keyField.alpha = 0.02;
@@ -173,6 +188,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    if (self.navigationController.navigationBarHidden)
+        [self.navigationController setNavigationBarHidden:NO animated:NO];
     [self.keyField resignFirstResponder];
     [UIApplication sharedApplication].idleTimerDisabled = NO;
     if (self.entry.observer == self)
@@ -198,14 +215,42 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
 - (void)layoutToolbar {
     CGRect b = self.view.bounds;
+    BOOL landscape = b.size.width > b.size.height;
+    if (!landscape)
+        self.landscapeTools = NO;
+
+    // Landscape: keep the navigation bar (键盘/最小化/关闭) and hide the bottom
+    // toolbar by default so the remote desktop gets almost the whole screen.
+    // The 工具 tab brings the bottom toolbar back.
+    if (self.navigationController && self.navigationController.navigationBarHidden)
+        [self.navigationController setNavigationBarHidden:NO animated:NO];
+
+    BOOL keyboardUp = self.keyboardHeight > 0;
+    BOOL showToolbar = !landscape || self.landscapeTools || keyboardUp;
     CGFloat h = 44;
-    CGFloat toolY = b.size.height - self.keyboardHeight - h;
-    self.toolbar.frame = CGRectMake(0, toolY, b.size.width, h);
-    // Keep the remote desktop below the navigation bar and above the toolbar
-    // (and the keyboard), so bars never cover the remote window title bar.
     CGFloat top = self.topLayoutGuide.length;
+    CGFloat toolY = b.size.height - self.keyboardHeight - h;
+    if (showToolbar) {
+        self.toolbar.hidden = NO;
+        self.toolbar.frame = CGRectMake(0, toolY, b.size.width, h);
+    } else {
+        self.toolbar.hidden = YES;
+        toolY = b.size.height;
+    }
+    // Keep the remote desktop below the navigation bar (portrait) and above
+    // the toolbar (and the keyboard), so bars never cover the remote window
+    // title bar.
     self.screenView.frame = CGRectMake(0, top, b.size.width, MAX(0, toolY - top));
     self.statusLabel.frame = self.screenView.frame;
+
+    self.toolsButton.hidden = !landscape;
+    self.toolsButton.frame = CGRectMake(4, (b.size.height - 36) / 2, 44, 36);
+    self.toolsButton.alpha = self.landscapeTools ? 0.9 : 0.45;
+}
+
+- (void)toggleLandscapeTools {
+    self.landscapeTools = !self.landscapeTools;
+    [self layoutToolbar];
 }
 
 - (UIButton *)addButtonTitle:(NSString *)title action:(SEL)action toX:(CGFloat)x {
@@ -334,6 +379,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     if (!self.bookmark.clipboardEnabled || !self.session)
         return;
     NSString *text = [UIPasteboard generalPasteboard].string;
+    IPadRDPDebugLog([NSString stringWithFormat:@"clip: sync iPad pasteboard to session len=%lu visible=%d",
+                                               (unsigned long)text.length, self.view.window != nil]);
     if (text.length > 0)
         [self.session sendClipboardText:text];
 }

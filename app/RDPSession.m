@@ -15,13 +15,64 @@
 #import <freerdp/client/cmdline.h>
 #import <freerdp/client/cliprdr.h>
 #import <winpr/string.h>
+#import <winpr/wlog.h>
 
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+// Debug log in the app's temp directory (ipadrdp.log for app events,
+// freerdp.log for the FreeRDP log). Used to diagnose session and clipboard
+// problems over SSH; the files are small and only written on real events.
+static void rdp_log(const char *fmt, ...) {
+    static char path[1024];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *p = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ipadrdp.log"];
+        snprintf(path, sizeof(path), "%s", p.fileSystemRepresentation);
+    });
+    FILE *f = fopen(path, "a");
+    if (!f)
+        return;
+    fprintf(f, "[%ld] ", (long)time(NULL));
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+
+void IPadRDPDebugLog(NSString *message) {
+    if (message)
+        rdp_log("%s", message.UTF8String);
+}
+
+static void rdp_setup_logging(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = NSTemporaryDirectory();
+        wLog *root = WLog_GetRoot();
+        if (!root)
+            return;
+        WLog_SetLogAppenderType(root, WLOG_APPENDER_FILE);
+        wLogAppender *appender = WLog_GetLogAppender(root);
+        if (appender) {
+            WLog_ConfigureAppender(appender, "outputfilename", (void *)"freerdp.log");
+            WLog_ConfigureAppender(appender, "outputfilepath", (void *)[dir fileSystemRepresentation]);
+        }
+        WLog_OpenAppender(root);
+        WLog_SetLogLevel(root, WLOG_INFO);
+        WLog_SetLogLevel(WLog_Get("com.freerdp.channels.cliprdr.client"), WLOG_DEBUG);
+        WLog_SetLogLevel(WLog_Get("com.freerdp.core.channel"), WLOG_DEBUG);
+    });
+}
 
 enum {
     RDP_EV_MOUSE = 1,
@@ -57,6 +108,7 @@ typedef struct rdp_session_ctx {
 #define SC(ctx) ((rdp_session_ctx *)(ctx))
 
 static void rdp_rebuild_bitmap(rdpContext *context, BOOL notify);
+static void rdp_handle_clip_send(rdp_session_ctx *sc);
 
 #pragma mark - Clipboard channel (text only)
 
@@ -79,7 +131,20 @@ static UINT clip_monitor_ready(CliprdrClientContext *cc, const CLIPRDR_MONITOR_R
     caps.msgType = CB_CLIP_CAPS;
     caps.cCapabilitiesSets = 1;
     caps.capabilitySets = (CLIPRDR_CAPABILITY_SET *)&gen;
-    return cc->ClientCapabilities(cc, &caps);
+    UINT rc = cc->ClientCapabilities(cc, &caps);
+    // A local clipboard text may have been queued before the channel was
+    // ready (for example while connecting); offer it now.
+    rdp_session_ctx *sc = cc->custom;
+    BOOL hasLocal = NO;
+    if (sc) {
+        pthread_mutex_lock(&sc->clipLock);
+        hasLocal = sc->localClipText != NULL;
+        pthread_mutex_unlock(&sc->clipLock);
+    }
+    rdp_log("clip: MonitorReady caps rc=%u hasLocal=%d", rc, (int)hasLocal);
+    if (rc == CHANNEL_RC_OK && hasLocal)
+        rdp_handle_clip_send(sc);
+    return rc;
 }
 
 static UINT clip_server_format_list_response(CliprdrClientContext *cc,
@@ -106,16 +171,18 @@ static UINT clip_server_format_list(CliprdrClientContext *cc, const CLIPRDR_FORM
     memset(&ack, 0, sizeof(ack));
     ack.msgType = CB_FORMAT_LIST_RESPONSE;
     ack.msgFlags = CB_RESPONSE_OK;
-    cc->ClientFormatListResponse(cc, &ack);
+    UINT rc = cc->ClientFormatListResponse(cc, &ack);
 
     if (hasText) {
         CLIPRDR_FORMAT_DATA_REQUEST req;
         memset(&req, 0, sizeof(req));
         req.msgType = CB_FORMAT_DATA_REQUEST;
         req.requestedFormatId = 13;
-        return cc->ClientFormatDataRequest(cc, &req);
+        rc = cc->ClientFormatDataRequest(cc, &req);
     }
-    return CHANNEL_RC_OK;
+    rdp_log("clip: ServerFormatList numFormats=%u hasText=%d rc=%u", list->numFormats,
+            (int)hasText, rc);
+    return rc;
 }
 
 static UINT clip_server_format_data_request(CliprdrClientContext *cc,
@@ -141,6 +208,8 @@ static UINT clip_server_format_data_request(CliprdrClientContext *cc,
         free(utf8);
     }
     if (wlen <= 0 || !w) {
+        rdp_log("clip: ServerFormatDataRequest fmt=%u fail (no local text)",
+                req->requestedFormatId);
         resp.msgFlags = CB_RESPONSE_FAIL;
         free(w);
         return cc->ClientFormatDataResponse(cc, &resp);
@@ -153,6 +222,7 @@ static UINT clip_server_format_data_request(CliprdrClientContext *cc,
     resp.dataLen = (n + 1) * sizeof(WCHAR);
     resp.requestedFormatData = (const BYTE *)w;
     UINT rc = cc->ClientFormatDataResponse(cc, &resp);
+    rdp_log("clip: ServerFormatDataRequest fmt=%u chars=%u rc=%u", req->requestedFormatId, n, rc);
     free(w);
     return rc;
 }
@@ -162,13 +232,18 @@ static UINT clip_server_format_data_response(CliprdrClientContext *cc,
     rdp_session_ctx *sc = cc->custom;
     if (!sc || !sc->clipEnabled)
         return CHANNEL_RC_OK;
-    if (!(resp->msgFlags & CB_RESPONSE_OK) || resp->dataLen < 2 || !resp->requestedFormatData)
+    if (!(resp->msgFlags & CB_RESPONSE_OK) || resp->dataLen < 2 || !resp->requestedFormatData) {
+        rdp_log("clip: FormatDataResponse not ok flags=0x%x len=%u", resp->msgFlags, resp->dataLen);
         return CHANNEL_RC_OK;
+    }
 
     NSUInteger n = resp->dataLen / 2;
     NSString *text = [[NSString alloc] initWithBytes:resp->requestedFormatData
                                               length:n * 2
                                             encoding:NSUTF16LittleEndianStringEncoding];
+    while (text.length > 0 && [text characterAtIndex:text.length - 1] == 0)
+        text = [text substringToIndex:text.length - 1];
+    rdp_log("clip: FormatDataResponse len=%u textLen=%lu", resp->dataLen, (unsigned long)text.length);
     if (text.length == 0)
         return CHANNEL_RC_OK;
 
@@ -180,8 +255,11 @@ static UINT clip_server_format_data_response(CliprdrClientContext *cc,
 }
 
 static void rdp_handle_clip_send(rdp_session_ctx *sc) {
-    if (!sc->cliprdr || !sc->clipEnabled)
+    if (!sc->cliprdr || !sc->clipEnabled) {
+        rdp_log("clip: send skipped (cliprdr=%d enabled=%d)", sc->cliprdr != NULL,
+                (int)sc->clipEnabled);
         return;
+    }
 
     CLIPRDR_FORMAT fmt;
     CLIPRDR_FORMAT_LIST list;
@@ -192,7 +270,8 @@ static void rdp_handle_clip_send(rdp_session_ctx *sc) {
     list.msgType = CB_FORMAT_LIST;
     list.numFormats = 1;
     list.formats = &fmt;
-    sc->cliprdr->ClientFormatList(sc->cliprdr, &list);
+    UINT rc = sc->cliprdr->ClientFormatList(sc->cliprdr, &list);
+    rdp_log("clip: ClientFormatList rc=%u", rc);
 }
 
 #pragma mark - FreeRDP callbacks
@@ -201,6 +280,8 @@ static void rdp_on_channel_connected(void *context, ChannelConnectedEventArgs *e
     rdp_session_ctx *sc = SC(context);
     if (!e || !e->name)
         return;
+    rdp_log("channel connected: %s iface=%d clipEnabled=%d", e->name, e->pInterface != NULL,
+            (int)sc->clipEnabled);
     if (strcmp(e->name, "cliprdr") == 0) {
         CliprdrClientContext *cc = (CliprdrClientContext *)e->pInterface;
         if (!cc)
@@ -220,6 +301,7 @@ static void rdp_on_channel_disconnected(void *context, ChannelDisconnectedEventA
     rdp_session_ctx *sc = SC(context);
     if (!e || !e->name)
         return;
+    rdp_log("channel disconnected: %s", e->name);
     if (strcmp(e->name, "cliprdr") == 0)
         sc->cliprdr = NULL;
 }
@@ -516,6 +598,7 @@ static void rdp_process_events(rdp_session_ctx *sc) {
                 instance->input->UnicodeKeyboardEvent(instance->input, ev.a, ev.b);
                 break;
             case RDP_EV_CLIP_SEND:
+                rdp_log("event: clip send");
                 rdp_handle_clip_send(sc);
                 break;
             case RDP_EV_DISCONNECT:
@@ -543,8 +626,11 @@ static void rdp_process_events(rdp_session_ctx *sc) {
     if (!self)
         return nil;
 
+    rdp_setup_logging();
     signal(SIGPIPE, SIG_IGN);
     _bookmark = bookmark;
+    rdp_log("session init: host=%s port=%ld clipboard=%d", bookmark.host.UTF8String ?: "",
+            (long)bookmark.port, (int)bookmark.clipboardEnabled);
 
     RDP_CLIENT_ENTRY_POINTS ep;
     rdp_client_entry(&ep);
@@ -655,6 +741,8 @@ static void rdp_process_events(rdp_session_ctx *sc) {
     free(sc->localClipText);
     sc->localClipText = strdup(utf8);
     pthread_mutex_unlock(&sc->clipLock);
+    rdp_log("clip: sendClipboardText len=%lu cliprdr=%d", (unsigned long)text.length,
+            sc->cliprdr != NULL);
     rdp_post_event(sc, RDP_EV_CLIP_SEND, 0, 0, 0, 0);
 }
 
@@ -667,6 +755,7 @@ static void rdp_process_events(rdp_session_ctx *sc) {
 
         rdpChannels *channels = instance->context->channels;
         BOOL connected = freerdp_connect(instance);
+        rdp_log("connect result=%d cliprdr=%d", (int)connected, sc->cliprdr != NULL);
 
         if (!connected) {
             UINT32 code = freerdp_get_last_error(instance->context);
