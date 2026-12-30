@@ -14,6 +14,7 @@
 #import <freerdp/client/channels.h>
 #import <freerdp/client/cmdline.h>
 #import <freerdp/client/cliprdr.h>
+#import <freerdp/client/disp.h>
 #import <winpr/string.h>
 #import <winpr/wlog.h>
 
@@ -80,6 +81,7 @@ enum {
     RDP_EV_UNICODE = 3,
     RDP_EV_CLIP_SEND = 4,
     RDP_EV_DISCONNECT = 5,
+    RDP_EV_RESIZE = 6,
 };
 
 typedef struct rdp_input_event {
@@ -97,6 +99,7 @@ typedef struct rdp_session_ctx {
     int pipeProd;
     int pipeCons;
     CliprdrClientContext *cliprdr;
+    DispClientContext *disp;
     volatile BOOL wantDisconnect;
     volatile BOOL renderPending;
     BOOL clipEnabled;
@@ -254,6 +257,25 @@ static UINT clip_server_format_data_response(CliprdrClientContext *cc,
     return CHANNEL_RC_OK;
 }
 
+static void rdp_handle_resize(rdp_session_ctx *sc, int w, int h) {
+    if (!sc->disp || !sc->disp->SendMonitorLayout) {
+        rdp_log("disp: resize %dx%d skipped (disp=%d)", w, h, sc->disp != NULL);
+        return;
+    }
+    DISPLAY_CONTROL_MONITOR_LAYOUT layout;
+    memset(&layout, 0, sizeof(layout));
+    layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+    layout.Width = (UINT32)w;
+    layout.Height = (UINT32)h;
+    layout.Orientation = 0; // landscape
+    layout.DesktopScaleFactor = 100;
+    layout.DeviceScaleFactor = 100;
+    layout.PhysicalWidth = (UINT32)(w / 75.0 * 25.4);
+    layout.PhysicalHeight = (UINT32)(h / 75.0 * 25.4);
+    UINT rc = sc->disp->SendMonitorLayout(sc->disp, 1, &layout);
+    rdp_log("disp: resize %dx%d rc=%u", w, h, rc);
+}
+
 static void rdp_handle_clip_send(rdp_session_ctx *sc) {
     if (!sc->cliprdr || !sc->clipEnabled) {
         rdp_log("clip: send skipped (cliprdr=%d enabled=%d)", sc->cliprdr != NULL,
@@ -294,6 +316,12 @@ static void rdp_on_channel_connected(void *context, ChannelConnectedEventArgs *e
         cc->ServerFormatDataRequest = clip_server_format_data_request;
         cc->ServerFormatDataResponse = clip_server_format_data_response;
         sc->cliprdr = cc;
+    } else if (strcmp(e->name, "disp") == 0) {
+        DispClientContext *dc = (DispClientContext *)e->pInterface;
+        if (!dc)
+            return;
+        sc->disp = dc;
+        rdp_log("disp: channel ready");
     }
 }
 
@@ -304,6 +332,8 @@ static void rdp_on_channel_disconnected(void *context, ChannelDisconnectedEventA
     rdp_log("channel disconnected: %s", e->name);
     if (strcmp(e->name, "cliprdr") == 0)
         sc->cliprdr = NULL;
+    else if (strcmp(e->name, "disp") == 0)
+        sc->disp = NULL;
 }
 
 static BOOL rdp_pre_connect(freerdp *instance) {
@@ -332,7 +362,7 @@ static BOOL rdp_pre_connect(freerdp *instance) {
     settings->SupportGraphicsPipeline = FALSE;
     settings->SupportEchoChannel = FALSE;
     settings->SupportSSHAgentChannel = FALSE;
-    settings->SupportDisplayControl = FALSE;
+    settings->SupportDisplayControl = TRUE;
     settings->SupportGeometryTracking = FALSE;
     settings->SupportVideoOptimized = FALSE;
     settings->MultiTouchInput = FALSE;
@@ -601,6 +631,9 @@ static void rdp_process_events(rdp_session_ctx *sc) {
                 rdp_log("event: clip send");
                 rdp_handle_clip_send(sc);
                 break;
+            case RDP_EV_RESIZE:
+                rdp_handle_resize(sc, ev.a, ev.b);
+                break;
             case RDP_EV_DISCONNECT:
                 sc->wantDisconnect = YES;
                 return;
@@ -730,6 +763,13 @@ static void rdp_process_events(rdp_session_ctx *sc) {
     rdp_post_event(_sc, RDP_EV_UNICODE, flags, ch, 0, 0);
 }
 
+- (void)requestDesktopSizeWidth:(uint16_t)width height:(uint16_t)height {
+    rdp_session_ctx *sc = _sc;
+    if (!sc || width < 200 || height < 200)
+        return;
+    rdp_post_event(sc, RDP_EV_RESIZE, width, height, 0, 0);
+}
+
 - (void)sendClipboardText:(NSString *)text {
     rdp_session_ctx *sc = _sc;
     if (!sc || !text)
@@ -822,6 +862,7 @@ static void rdp_process_events(rdp_session_ctx *sc) {
             }
 
             sc->cliprdr = NULL;
+            sc->disp = NULL;
             if (sc->bitmapContext) {
                 CGContextRelease(sc->bitmapContext);
                 sc->bitmapContext = NULL;

@@ -47,6 +47,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, assign) CGFloat wheelRemainder; // points not yet sent as a wheel notch
 @property (nonatomic, strong) UIButton *toolsButton;     // landscape: show/hide the bottom toolbar
 @property (nonatomic, assign) BOOL landscapeTools;       // toolbar shown in landscape
+@property (nonatomic, assign) int requestedW;            // last desktop size requested from the server
+@property (nonatomic, assign) int requestedH;
 @end
 
 @implementation RDPSessionViewController
@@ -57,6 +59,8 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
         _bookmark = bookmark;
         _remoteW = 1024;
         _remoteH = 768;
+        _requestedW = 1024;
+        _requestedH = 768;
         _mouseQueue = dispatch_queue_create("com.samaidev.ipadrdp.mouse", DISPATCH_QUEUE_SERIAL);
     }
     return self;
@@ -219,23 +223,27 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     if (!landscape)
         self.landscapeTools = NO;
 
+    BOOL keyboardUp = self.keyboardHeight > 0;
+
     // Landscape: keep the navigation bar (键盘/最小化/关闭) and hide the bottom
     // toolbar by default so the remote desktop gets almost the whole screen.
-    // The 工具 tab brings the bottom toolbar back.
-    if (self.navigationController && self.navigationController.navigationBarHidden)
-        [self.navigationController setNavigationBarHidden:NO animated:NO];
+    // The 工具 tab brings the bottom toolbar back. While the keyboard is up,
+    // hide both bars so the remote desktop gets all the space above the
+    // keyboard; the navigation bar returns when the keyboard hides.
+    BOOL hideNav = landscape && keyboardUp;
+    if (self.navigationController && self.navigationController.navigationBarHidden != hideNav)
+        [self.navigationController setNavigationBarHidden:hideNav animated:NO];
 
-    BOOL keyboardUp = self.keyboardHeight > 0;
-    BOOL showToolbar = !landscape || self.landscapeTools || keyboardUp;
+    BOOL showToolbar = landscape ? (!keyboardUp && self.landscapeTools) : YES;
     CGFloat h = 44;
-    CGFloat top = self.topLayoutGuide.length;
+    CGFloat top = hideNav ? 0 : self.topLayoutGuide.length;
     CGFloat toolY = b.size.height - self.keyboardHeight - h;
     if (showToolbar) {
         self.toolbar.hidden = NO;
         self.toolbar.frame = CGRectMake(0, toolY, b.size.width, h);
     } else {
         self.toolbar.hidden = YES;
-        toolY = b.size.height;
+        toolY = b.size.height - (hideNav ? self.keyboardHeight : 0);
     }
     // Keep the remote desktop below the navigation bar (portrait) and above
     // the toolbar (and the keyboard), so bars never cover the remote window
@@ -243,9 +251,24 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     self.screenView.frame = CGRectMake(0, top, b.size.width, MAX(0, toolY - top));
     self.statusLabel.frame = self.screenView.frame;
 
-    self.toolsButton.hidden = !landscape;
-    self.toolsButton.frame = CGRectMake(4, (b.size.height - 36) / 2, 44, 36);
+    self.toolsButton.hidden = !landscape || keyboardUp;
+    self.toolsButton.frame = CGRectMake(4, top + (toolY - top - 36) / 2, 44, 36);
     self.toolsButton.alpha = self.landscapeTools ? 0.9 : 0.45;
+
+    // Landscape + keyboard: resize the remote desktop to the visible area so
+    // it fills it without empty bands. Restore the full size afterwards.
+    CGSize screen = [UIScreen mainScreen].bounds.size;
+    int wantW = (int)MAX(screen.width, screen.height);
+    int wantH = (int)MIN(screen.width, screen.height);
+    if (hideNav) {
+        wantW = MAX(200, (int)b.size.width / 2 * 2);
+        wantH = MAX(200, ((int)(b.size.height - self.keyboardHeight)) / 2 * 2);
+    }
+    if (wantW != self.requestedW || wantH != self.requestedH) {
+        self.requestedW = wantW;
+        self.requestedH = wantH;
+        [self.session requestDesktopSizeWidth:(uint16_t)wantW height:(uint16_t)wantH];
+    }
 }
 
 - (void)toggleLandscapeTools {

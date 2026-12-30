@@ -30,6 +30,8 @@
 - (void)sendUnicode:(uint16_t)ch down:(BOOL)down;
 // Sends local text to the remote clipboard (text only).
 - (void)sendClipboardText:(NSString *)text;
+// Asks the remote desktop to change its resolution (dynamic resize, DisplayControl).
+- (void)requestDesktopSizeWidth:(uint16_t)width height:(uint16_t)height;
 
 @end
 
