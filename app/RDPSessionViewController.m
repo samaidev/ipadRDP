@@ -671,6 +671,9 @@ static uint16_t scancodeForChar(unichar ch) {
     if (g.state == UIGestureRecognizerStateBegan) {
         self.wheelLast = p;
         self.wheelRemainder = 0;
+        // Click where the fingers land first, so the pane or window under
+        // them gets focus and accepts the wheel right away.
+        [self sendMouseClickAtPoint:p right:NO];
     } else if (g.state == UIGestureRecognizerStateChanged) {
         CGFloat dy = p.y - self.wheelLast.y; // fingers moving down => dy > 0
         self.wheelLast = p;
@@ -678,11 +681,11 @@ static uint16_t scancodeForChar(unichar ch) {
             return;
         self.wheelRemainder += dy;
         while (self.wheelRemainder >= kScrollStep) {
-            [self sendMouseFlags:kWheelUp atPoint:p];
+            [self sendWheelFlags:kWheelUp atPoint:p];
             self.wheelRemainder -= kScrollStep;
         }
         while (self.wheelRemainder <= -kScrollStep) {
-            [self sendMouseFlags:kWheelDown atPoint:p];
+            [self sendWheelFlags:kWheelDown atPoint:p];
             self.wheelRemainder += kScrollStep;
         }
     } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
@@ -735,6 +738,18 @@ static uint16_t scancodeForChar(unichar ch) {
     if (![self remoteX:&x y:&y forPoint:point])
         return;
     [self.session sendMouseFlags:flags x:x y:y];
+}
+
+// Wheel events go through the mouse queue so they arrive after the focus
+// click that starts a two-finger scroll.
+- (void)sendWheelFlags:(uint16_t)flags atPoint:(CGPoint)point {
+    uint16_t x = 0, y = 0;
+    if (![self remoteX:&x y:&y forPoint:point])
+        return;
+    RDPSession *session = self.session;
+    dispatch_async(self.mouseQueue, ^{
+        [session sendMouseFlags:flags x:x y:y];
+    });
 }
 
 #pragma mark - Alerts
