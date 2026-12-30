@@ -83,10 +83,14 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     self.title = [self.bookmark displayName];
 
     self.navigationItem.hidesBackButton = YES;
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeSessionTapped)];
-    self.navigationItem.rightBarButtonItem =
+    // Right side, left to right: 键盘 | 最小化 | 关闭.
+    UIBarButtonItem *kbItem =
         [[UIBarButtonItem alloc] initWithTitle:@"键盘" style:UIBarButtonItemStylePlain target:self action:@selector(toggleKeyboard)];
+    UIBarButtonItem *minItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"最小化" style:UIBarButtonItemStylePlain target:self action:@selector(minimizeTapped)];
+    UIBarButtonItem *closeItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭" style:UIBarButtonItemStylePlain target:self action:@selector(closeSessionTapped)];
+    self.navigationItem.rightBarButtonItems = @[closeItem, minItem, kbItem];
 
     self.screenView = [[UIView alloc] initWithFrame:self.view.bounds];
     self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -411,6 +415,22 @@ static uint16_t scancodeForChar(unichar ch) {
     uint16_t code = (uint16_t)(tag & 0xFFFF);
     BOOL extended = (tag & 0x10000) != 0;
     [self sendKeyCode:code extended:extended];
+}
+
+- (BOOL)textField:(UITextField *)tf shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string {
+    if (tf.markedTextRange != nil)
+        return YES; // IME composition: let UIKit commit first
+    // Backspace / delete. Send one Backspace scancode per removed character,
+    // and still send one when the hidden field is already empty so the user
+    // can delete text that exists only on the remote side.
+    if (string.length == 0 && tf.text.length >= range.length) {
+        NSUInteger n = range.length > 0 ? range.length : 1;
+        for (NSUInteger i = 0; i < n; i++)
+            [self tapKey:0x0E extended:NO];
+        if (range.length > 0)
+            self.lastKeyText = [tf.text stringByReplacingCharactersInRange:range withString:@""];
+    }
+    return YES;
 }
 
 - (void)keyFieldChanged:(UITextField *)tf {
