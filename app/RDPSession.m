@@ -348,7 +348,8 @@ static BOOL rdp_pre_connect(freerdp *instance) {
     // freerdp_client_load_addins() fails (ERRCONNECT_PRE_CONNECT_FAILED, 131073)
     // if any other addin (rdpsnd, rdpdr, audin, ...) is requested, so turn all
     // optional channels off here.
-    settings->AudioPlayback = FALSE;
+    // Remote desktop sound playback (rdpsnd channel, iOS AudioUnit backend).
+    settings->AudioPlayback = TRUE;
     settings->AudioCapture = FALSE;
     settings->DeviceRedirection = FALSE;
     settings->RedirectDrives = FALSE;
