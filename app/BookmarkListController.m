@@ -4,9 +4,20 @@
 #import "RDPSessionViewController.h"
 #import "RDPSessionManager.h"
 
+static NSString *const kSortModeKey = @"bookmarkSortMode";
+
+typedef NS_ENUM(NSInteger, BookmarkSortMode) {
+    BookmarkSortModeManual = 0,
+    BookmarkSortModeNameAsc,
+    BookmarkSortModeNameDesc,
+    BookmarkSortModeHostAsc,
+    BookmarkSortModeHostDesc,
+};
+
 @interface BookmarkListController ()
 @property (nonatomic, strong) NSMutableArray *bookmarks;
 @property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, assign) BookmarkSortMode sortMode;
 @end
 
 @implementation BookmarkListController
@@ -19,10 +30,15 @@
 
     self.navigationItem.leftBarButtonItem =
         [[UIBarButtonItem alloc] initWithTitle:@"编辑" style:UIBarButtonItemStylePlain target:self action:@selector(editTapped)];
-    self.navigationItem.rightBarButtonItem =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addTapped)];
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addTapped)],
+        [[UIBarButtonItem alloc] initWithTitle:@"排序" style:UIBarButtonItemStylePlain target:self action:@selector(sortTapped)],
+    ];
+
+    self.sortMode = [[NSUserDefaults standardUserDefaults] integerForKey:kSortModeKey];
 
     self.bookmarks = [NSMutableArray arrayWithArray:[Bookmark loadAll]];
+    [self applySort];
 
     self.emptyLabel = [[UILabel alloc] initWithFrame:self.view.bounds];
     self.emptyLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -48,6 +64,7 @@
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.bookmarks = [NSMutableArray arrayWithArray:[Bookmark loadAll]];
+    [self applySort];
     self.emptyLabel.hidden = self.bookmarks.count > 0;
     [self.tableView reloadData];
     // The session controller restores this on exit; keep enabled here.
@@ -70,16 +87,79 @@
     [self presentViewController:nav animated:YES completion:nil];
 }
 
+- (void)sortTapped {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"排序" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *titles = @[@"按名称 (A-Z)", @"按名称 (Z-A)", @"按地址 (A-Z)", @"按地址 (Z-A)", @"恢复默认顺序"];
+    NSArray *modes = @[@(BookmarkSortModeNameAsc), @(BookmarkSortModeNameDesc), @(BookmarkSortModeHostAsc), @(BookmarkSortModeHostDesc), @(BookmarkSortModeManual)];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        BookmarkSortMode m = [modes[i] integerValue];
+        UIAlertAction *a = [UIAlertAction actionWithTitle:titles[i] style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+            self.sortMode = m;
+            [[NSUserDefaults standardUserDefaults] setInteger:m forKey:kSortModeKey];
+            [self applySort];
+            [self.tableView reloadData];
+        }];
+        if (m == self.sortMode) {
+            // mark current selection in title
+        }
+        [ac addAction:a];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    // iPad popover anchor
+    ac.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItems.lastObject;
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)applySort {
+    if (self.sortMode == BookmarkSortModeManual) return;
+    [self.bookmarks sortUsingComparator:^NSComparisonResult(Bookmark *a, Bookmark *b) {
+        NSString *ka, *kb;
+        BOOL byName = (self.sortMode == BookmarkSortModeNameAsc || self.sortMode == BookmarkSortModeNameDesc);
+        if (byName) { ka = a.displayName; kb = b.displayName; }
+        else { ka = a.host; kb = b.host; }
+        NSComparisonResult r = [ka localizedCaseInsensitiveCompare:kb];
+        BOOL desc = (self.sortMode == BookmarkSortModeNameDesc || self.sortMode == BookmarkSortModeHostDesc);
+        if (desc) {
+            if (r == NSOrderedAscending) r = NSOrderedDescending;
+            else if (r == NSOrderedDescending) r = NSOrderedAscending;
+        }
+        return r;
+    }];
+}
+
+static NSUInteger indexOfBookmarkByKey(Bookmark *target, NSArray *array) {
+    for (NSUInteger i = 0; i < array.count; i++) {
+        Bookmark *x = array[i];
+        if ([x.host isEqualToString:target.host] && x.port == target.port &&
+            [x.name isEqualToString:target.name] && [x.username isEqualToString:target.username])
+            return i;
+    }
+    return NSNotFound;
+}
+
 - (void)editBookmark:(Bookmark *)bookmark {
+    Bookmark *original = [[Bookmark alloc] init];
+    original.name = bookmark.name;
+    original.host = bookmark.host;
+    original.port = bookmark.port;
+    original.username = bookmark.username;
+
     BookmarkEditorController *ed = [[BookmarkEditorController alloc] initWithBookmark:bookmark];
     ed.onSave = ^(Bookmark *b) {
         NSMutableArray *all = [NSMutableArray arrayWithArray:[Bookmark loadAll]];
-        NSUInteger idx = [self.bookmarks indexOfObject:bookmark];
-        if (idx != NSNotFound && idx < all.count)
+        NSUInteger idx = indexOfBookmarkByKey(original, all);
+        if (idx != NSNotFound)
             [all replaceObjectAtIndex:idx withObject:b];
         else
             [all addObject:b];
         [Bookmark saveAll:all];
+
+        NSUInteger localIdx = [self.bookmarks indexOfObject:bookmark];
+        if (localIdx != NSNotFound)
+            self.bookmarks[localIdx] = b;
+        [self applySort];
+        [self.tableView reloadData];
+        self.emptyLabel.hidden = self.bookmarks.count > 0;
     };
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:ed];
     [self presentViewController:nav animated:YES completion:nil];
@@ -136,7 +216,9 @@
     if (editingStyle == UITableViewCellEditingStyleDelete) {
         Bookmark *b = self.bookmarks[indexPath.row];
         NSMutableArray *all = [NSMutableArray arrayWithArray:[Bookmark loadAll]];
-        [all removeObject:b];
+        NSUInteger idx = indexOfBookmarkByKey(b, all);
+        if (idx != NSNotFound)
+            [all removeObjectAtIndex:idx];
         [Bookmark saveAll:all];
         [self.bookmarks removeObjectAtIndex:indexPath.row];
         [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationFade];

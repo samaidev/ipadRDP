@@ -45,8 +45,6 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 @property (nonatomic, assign) CGPoint longPressStart;
 @property (nonatomic, assign) CGPoint wheelLast;
 @property (nonatomic, assign) CGFloat wheelRemainder; // points not yet sent as a wheel notch
-@property (nonatomic, strong) UIButton *toolsButton;     // landscape: show/hide the bottom toolbar
-@property (nonatomic, assign) BOOL landscapeTools;       // toolbar shown in landscape
 @property (nonatomic, assign) int requestedW;            // last desktop size requested from the server
 @property (nonatomic, assign) int requestedH;
 @property (nonatomic, strong) UIBarButtonItem *kbItem;
@@ -117,6 +115,7 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     self.screenView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     self.screenView.backgroundColor = [UIColor blackColor];
     self.screenView.layer.contentsGravity = kCAGravityResizeAspect;
+    self.screenView.layer.masksToBounds = YES;
     self.screenView.layer.backgroundColor = [UIColor blackColor].CGColor;
     self.screenView.multipleTouchEnabled = YES;
     [self.view addSubview:self.screenView];
@@ -133,19 +132,6 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 
     [self buildToolbar];
     [self buildGestures];
-
-    // Landscape shows the remote desktop edge to edge (the iPad 4 screen is
-    // 1024x768, the same 4:3 as the remote session). This small tab brings the
-    // bottom toolbar back when it is hidden.
-    self.toolsButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.toolsButton setTitle:@"工具" forState:UIControlStateNormal];
-    self.toolsButton.titleLabel.font = [UIFont systemFontOfSize:14];
-    [self.toolsButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    self.toolsButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
-    self.toolsButton.layer.cornerRadius = 6;
-    self.toolsButton.hidden = YES;
-    [self.toolsButton addTarget:self action:@selector(toggleLandscapeTools) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:self.toolsButton];
 
     // Invisible text field: becomes first responder so the iPad keyboard shows up.
     self.keyField = [[UITextField alloc] initWithFrame:CGRectMake(self.view.bounds.size.width / 2, 80, 2, 2)];
@@ -299,8 +285,7 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
 - (void)layoutToolbar {
     CGRect b = self.view.bounds;
     BOOL landscape = b.size.width > b.size.height;
-    if (!landscape)
-        self.landscapeTools = NO;
+    self.screenView.layer.contentsGravity = kCAGravityResizeAspect;
 
     BOOL keyboardUp = self.keyboardHeight > 0;
 
@@ -313,7 +298,7 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     if (self.navigationController && self.navigationController.navigationBarHidden != hideNav)
         [self.navigationController setNavigationBarHidden:hideNav animated:NO];
 
-    BOOL showToolbar = landscape ? (!keyboardUp && self.landscapeTools) : YES;
+    BOOL showToolbar = landscape ? NO : YES;
     CGFloat h = 44;
     CGFloat top = hideNav ? 0 : self.topLayoutGuide.length;
     CGFloat toolY = b.size.height - self.keyboardHeight - h;
@@ -326,13 +311,14 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     }
     // Keep the remote desktop below the navigation bar (portrait) and above
     // the toolbar (and the keyboard), so bars never cover the remote window
-    // title bar.
-    self.screenView.frame = CGRectMake(0, top, b.size.width, MAX(0, toolY - top));
+    // title bar. Add a small gap so the menu bar and the desktop do not touch.
+    CGFloat gap = 8;
+    CGFloat availTop = top + (top > 0 ? gap : 0);
+    CGFloat availBottom = toolY - (showToolbar ? gap : 0);
+    if (availBottom < availTop) availBottom = availTop;
+    CGRect availRect = CGRectMake(0, availTop, b.size.width, MAX(0, availBottom - availTop));
+    self.screenView.frame = availRect;
     self.statusLabel.frame = self.screenView.frame;
-
-    self.toolsButton.hidden = !landscape || keyboardUp;
-    self.toolsButton.frame = CGRectMake(4, top + (toolY - top - 36) / 2, 44, 36);
-    self.toolsButton.alpha = self.landscapeTools ? 0.9 : 0.45;
 
     // Landscape + keyboard: resize the remote desktop to the visible area so
     // it fills it without empty bands. Restore the full size afterwards.
@@ -342,17 +328,15 @@ static const uint16_t kWheelDown = PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | 
     if (hideNav) {
         wantW = MAX(200, (int)b.size.width / 2 * 2);
         wantH = MAX(200, ((int)(b.size.height - self.keyboardHeight)) / 2 * 2);
+    } else if (landscape) {
+        wantW = MAX(200, (int)b.size.width / 2 * 2);
+        wantH = MAX(200, ((int)(b.size.height - top - gap)) / 2 * 2);
     }
     if (wantW != self.requestedW || wantH != self.requestedH) {
         self.requestedW = wantW;
         self.requestedH = wantH;
         [self.session requestDesktopSizeWidth:(uint16_t)wantW height:(uint16_t)wantH];
     }
-}
-
-- (void)toggleLandscapeTools {
-    self.landscapeTools = !self.landscapeTools;
-    [self layoutToolbar];
 }
 
 - (UIButton *)addButtonTitle:(NSString *)title action:(SEL)action toX:(CGFloat)x {
